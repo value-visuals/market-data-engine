@@ -3,7 +3,7 @@ import { ingestCrypto, backfillCrypto } from "./jobs/crypto.job.js";
 import { ingestMetals, backfillMetals } from "./jobs/metals.job.js";
 import { startAssetMarketCapScheduler } from "./jobs/assetmarketcap.job.js";
 
-const CRYPTO_INTERVAL_MS = 5 * 60 * 1000;
+const CRYPTO_INTERVAL_MS = (process.env.COINGECKO_API_KEY?.trim() ? 5 : 30) * 60 * 1000;
 const METALS_INTERVAL_MS = 30 * 60 * 1000;
 
 async function runBackfill() {
