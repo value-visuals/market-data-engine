@@ -3,18 +3,14 @@
 import axios from "axios";
 
 import {
+  getCoinGeckoConfig,
+  coinGeckoHttpError,
+} from "../config/coingecko.js";
+
+import {
   saveCandles,
   getLatestCandle,
 } from "../repositories/market-data.repository.js";
-
-
-const COINGECKO_BASE_URL =
-  "https://api.coingecko.com/api/v3";
-
-
-const COINGECKO_API_KEY =
-  process.env.COINGECKO_API_KEY || null;
-
 
 /**
  * Maximum historical coverage used when a series has
@@ -22,27 +18,23 @@ const COINGECKO_API_KEY =
  */
 const MAX_HISTORY_DAYS = 365;
 
-
 /**
- * Assets currently supported by the market-data engine.
+ * Supported crypto assets.
  */
 const CRYPTO_ASSETS = [
   {
     symbol: "BTC",
     coinId: "bitcoin",
   },
-
   {
     symbol: "ETH",
     coinId: "ethereum",
   },
-
   {
     symbol: "XMR",
     coinId: "monero",
   },
 ];
-
 
 /**
  * Quote currencies stored independently in Firebase.
@@ -53,69 +45,43 @@ const CRYPTO_CURRENCIES = [
   "GBP",
 ];
 
-
 /**
- * Normal live lookback.
+ * The scheduler runs every 30 minutes.
  *
- * The scheduler runs every 15 minutes, so 20 minutes
- * provides a small safety overlap.
+ * A 20-minute minimum lookback provides overlap
+ * when the latest stored point is recent.
  */
 const LIVE_LOOKBACK_MINUTES = 20;
 
-
 /**
- * CoinGecko can rate-limit rapid successive requests.
- *
- * Keep requests sequential and introduce a small delay
- * between successful requests.
+ * Delay between CoinGecko series requests.
  */
 const REQUEST_DELAY_MS = 1500;
 
-
 /**
- * Retry configuration for HTTP 429 responses.
- *
- * A 429 should not cause the entire crypto ingestion run
- * to fail. We wait and retry the same series.
+ * Maximum retry attempts for rate limiting
+ * and transient server failures.
  */
 const MAX_RETRIES = 3;
 
-
-/**
- * Maximum delay used when CoinGecko supplies a Retry-After
- * response header.
- */
 const MAX_RETRY_DELAY_MS = 60_000;
-
 
 /* ============================================================================
    HELPERS
    ========================================================================== */
 
-
-/**
- * Normalize currency.
- */
 function normalizeCurrency(currency) {
   return String(currency || "")
     .trim()
     .toUpperCase();
 }
 
-
-/**
- * Sleep for the specified number of milliseconds.
- */
 function sleep(ms) {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
 }
 
-
-/**
- * Extract a useful HTTP status code from an Axios error.
- */
 function getHttpStatus(error) {
   return (
     error?.response?.status ??
@@ -124,24 +90,17 @@ function getHttpStatus(error) {
   );
 }
 
-
 /**
- * Calculate a retry delay.
- *
  * Prefer CoinGecko's Retry-After header when available.
  * Otherwise use exponential backoff.
  */
-function getRetryDelay(
-  error,
-  retryNumber
-) {
+function getRetryDelay(error, retryNumber) {
   const retryAfter =
     error?.response?.headers?.["retry-after"] ??
     error?.response?.headers?.["Retry-After"];
 
   if (retryAfter) {
-    const seconds =
-      Number(retryAfter);
+    const seconds = Number(retryAfter);
 
     if (
       Number.isFinite(seconds) &&
@@ -155,40 +114,24 @@ function getRetryDelay(
   }
 
   return Math.min(
-    2000 *
-      Math.pow(
-        2,
-        retryNumber
-      ),
+    2000 * Math.pow(2, retryNumber),
     MAX_RETRY_DELAY_MS
   );
 }
 
-
 /**
- * Fetch CoinGecko market history.
+ * Fetch CoinGecko historical pricing data.
  *
  * CoinGecko returns:
  *
  * {
- *   prices: [
- *     [timestamp, price],
- *     ...
- *   ],
- *   market_caps: [
- *     [timestamp, marketCap],
- *     ...
- *   ],
- *   total_volumes: [
- *     [timestamp, volume],
- *     ...
- *   ]
+ *   prices: [[timestamp, price]],
+ *   market_caps: [[timestamp, marketCap]],
+ *   total_volumes: [[timestamp, volume]]
  * }
  *
- * The timestamp is milliseconds.
- *
- * Requests are retried only for rate limiting and transient
- * server failures.
+ * Response timestamps are milliseconds.
+ * Request timestamps are Unix seconds.
  */
 async function fetchCoinGeckoHistory(
   coinId,
@@ -199,33 +142,14 @@ async function fetchCoinGeckoHistory(
   const normalizedCurrency =
     normalizeCurrency(currency);
 
-
   const params = {
-    vs_currency:
-      normalizedCurrency.toLowerCase(),
-
-    from:
-      Math.floor(
-        start.getTime() / 1000
-      ),
-
-    to:
-      Math.floor(
-        end.getTime() / 1000
-      ),
+    vs_currency: normalizedCurrency.toLowerCase(),
+    from: Math.floor(start.getTime() / 1000),
+    to: Math.floor(end.getTime() / 1000),
   };
 
-
-  const headers = {
-    accept: "application/json",
-  };
-
-
-  if (COINGECKO_API_KEY) {
-    headers["x-cg-demo-api-key"] =
-      COINGECKO_API_KEY;
-  }
-
+  const { baseUrl, headers } =
+    getCoinGeckoConfig();
 
   for (
     let retry = 0;
@@ -233,42 +157,38 @@ async function fetchCoinGeckoHistory(
     retry++
   ) {
     try {
-      const response =
-        await axios.get(
-          `${COINGECKO_BASE_URL}/coins/${coinId}/market_chart/range`,
-          {
-            params,
-            headers,
-            timeout: 15_000,
-          }
-        );
-
+      const response = await axios.get(
+        `${baseUrl}/coins/${coinId}/market_chart/range`,
+        {
+          params,
+          headers,
+          timeout: 15_000,
+          maxRedirects: 0,
+        }
+      );
 
       return response.data;
     } catch (error) {
-      const status =
-        getHttpStatus(error);
-
+      const status = getHttpStatus(error);
 
       const retryable =
         status === 429 ||
         status >= 500;
 
-
       if (
         !retryable ||
         retry >= MAX_RETRIES
       ) {
-        throw error;
+        throw coinGeckoHttpError(
+          status,
+          error?.response?.data
+        );
       }
 
-
-      const delay =
-        getRetryDelay(
-          error,
-          retry
-        );
-
+      const delay = getRetryDelay(
+        error,
+        retry
+      );
 
       console.warn(
         `[crypto] CoinGecko ${status} for ` +
@@ -277,85 +197,51 @@ async function fetchCoinGeckoHistory(
         `(attempt ${retry + 1}/${MAX_RETRIES})`
       );
 
-
       await sleep(delay);
     }
   }
-
 
   throw new Error(
     "CoinGecko request failed after retries"
   );
 }
 
-
 /**
- * Convert CoinGecko's parallel arrays into our candle shape.
+ * Convert CoinGecko's parallel arrays into the
+ * existing Firebase candle structure.
  *
- * CoinGecko's historical market-chart endpoint is price-based
- * rather than true OHLC candle data.
+ * Historical market-chart data is price-based
+ * rather than true OHLC data.
  *
  * Therefore:
- *
- *   open  = price
- *   high  = price
- *   low   = price
- *   close = price
- *
- * This matches the structure used by the existing chart API.
+ *   open = high = low = close = price
  */
 function normalizeCryptoCandles(
   symbol,
   currency,
   data
 ) {
-  const prices =
-    Array.isArray(
-      data?.prices
-    )
-      ? data.prices
-      : [];
+  const prices = Array.isArray(data?.prices)
+    ? data.prices
+    : [];
 
+  const marketCaps = Array.isArray(data?.market_caps)
+    ? data.market_caps
+    : [];
 
-  const marketCaps =
-    Array.isArray(
-      data?.market_caps
-    )
-      ? data.market_caps
-      : [];
+  const volumes = Array.isArray(data?.total_volumes)
+    ? data.total_volumes
+    : [];
 
-
-  const volumes =
-    Array.isArray(
-      data?.total_volumes
-    )
-      ? data.total_volumes
-      : [];
-
-
-  /*
-   * Build lookup maps for market cap and volume.
-   *
-   * CoinGecko normally uses matching timestamps, but keeping
-   * these independent makes the ingestion more resilient.
-   */
-  const marketCapMap =
-    new Map();
-
+  const marketCapMap = new Map();
 
   for (const entry of marketCaps) {
     if (!Array.isArray(entry)) {
       continue;
     }
 
-
-    const timestamp =
-      Number(entry[0]);
-
-
-    const marketCap =
-      Number(entry[1]);
-
+    const timestamp = Number(entry[0]);
+    const marketCap = Number(entry[1]);
 
     if (
       !Number.isFinite(timestamp) ||
@@ -364,31 +250,18 @@ function normalizeCryptoCandles(
       continue;
     }
 
-
-    marketCapMap.set(
-      timestamp,
-      marketCap
-    );
+    marketCapMap.set(timestamp, marketCap);
   }
 
-
-  const volumeMap =
-    new Map();
-
+  const volumeMap = new Map();
 
   for (const entry of volumes) {
     if (!Array.isArray(entry)) {
       continue;
     }
 
-
-    const timestamp =
-      Number(entry[0]);
-
-
-    const volume =
-      Number(entry[1]);
-
+    const timestamp = Number(entry[0]);
+    const volume = Number(entry[1]);
 
     if (
       !Number.isFinite(timestamp) ||
@@ -397,31 +270,18 @@ function normalizeCryptoCandles(
       continue;
     }
 
-
-    volumeMap.set(
-      timestamp,
-      volume
-    );
+    volumeMap.set(timestamp, volume);
   }
 
-
-  const unique =
-    new Map();
-
+  const unique = new Map();
 
   for (const entry of prices) {
     if (!Array.isArray(entry)) {
       continue;
     }
 
-
-    const timestamp =
-      Number(entry[0]);
-
-
-    const price =
-      Number(entry[1]);
-
+    const timestamp = Number(entry[0]);
+    const price = Number(entry[1]);
 
     if (
       !Number.isFinite(timestamp) ||
@@ -430,122 +290,71 @@ function normalizeCryptoCandles(
       continue;
     }
 
+    unique.set(timestamp, {
+      symbol: String(symbol)
+        .trim()
+        .toUpperCase(),
 
-    unique.set(
+      currency: normalizeCurrency(currency),
+
       timestamp,
-      {
-        symbol:
-          String(symbol)
-            .trim()
-            .toUpperCase(),
 
-        currency:
-          normalizeCurrency(
-            currency
-          ),
+      open: price,
+      high: price,
+      low: price,
+      close: price,
+      price,
 
-        timestamp,
+      marketCap:
+        marketCapMap.get(timestamp) ?? null,
 
-        open: price,
-
-        high: price,
-
-        low: price,
-
-        close: price,
-
-        price,
-
-        marketCap:
-          marketCapMap.get(
-            timestamp
-          ) ?? null,
-
-        volume:
-          volumeMap.get(
-            timestamp
-          ) ?? null,
-      }
-    );
+      volume:
+        volumeMap.get(timestamp) ?? null,
+    });
   }
 
-
-  return Array.from(
-    unique.values()
-  ).sort(
-    (a, b) =>
-      a.timestamp -
-      b.timestamp
+  return Array.from(unique.values()).sort(
+    (a, b) => a.timestamp - b.timestamp
   );
 }
 
-
 /**
- * Calculate a start date for historical backfill.
+ * Calculate the start date for historical backfills.
  */
 function historyStart(days) {
-  const end =
-    new Date();
-
+  const end = new Date();
 
   return new Date(
     end.getTime() -
-      days *
-        24 *
-        60 *
-        60 *
-        1000
+      days * 24 * 60 * 60 * 1000
   );
 }
 
-
 /**
- * Build a readable series name for logs.
+ * Format asset and currency names for logging.
  */
-function seriesName(
-  symbol,
-  currency
-) {
+function seriesName(symbol, currency) {
   return (
     `${String(symbol).toUpperCase()}/` +
     `${normalizeCurrency(currency)}`
   );
 }
 
-
 /**
- * Pause between CoinGecko series requests.
- *
- * This is intentionally applied only between successful
- * series requests. Retries have their own backoff.
+ * Pause between CoinGecko requests.
  */
 async function waitBetweenRequests() {
-  if (
-    REQUEST_DELAY_MS > 0
-  ) {
-    await sleep(
-      REQUEST_DELAY_MS
-    );
+  if (REQUEST_DELAY_MS > 0) {
+    await sleep(REQUEST_DELAY_MS);
   }
 }
-
 
 /* ============================================================================
    HISTORICAL INGESTION
    ========================================================================== */
 
-
 /**
- * Ingest historical crypto data for ONE symbol + currency.
- *
- * Example:
- *
- * ingestCryptoHistory({
- *   symbol: "BTC",
- *   coinId: "bitcoin",
- *   currency: "GBP",
- *   days: 365
- * });
+ * Ingest historical data for one asset/currency series.
  */
 export async function ingestCryptoHistory({
   symbol,
@@ -556,118 +365,80 @@ export async function ingestCryptoHistory({
   const normalizedCurrency =
     normalizeCurrency(currency);
 
+  const end = new Date();
 
-  const end =
-    new Date();
+  const safeDays = Math.min(
+    Number(days) || MAX_HISTORY_DAYS,
+    MAX_HISTORY_DAYS
+  );
 
+  const start = historyStart(safeDays);
 
-  const safeDays =
-    Math.min(
-      Number(days) || MAX_HISTORY_DAYS,
-      MAX_HISTORY_DAYS
-    );
-
-
-  const start =
-    historyStart(
-      safeDays
-    );
-
-
-  const name =
-    seriesName(
-      symbol,
-      normalizedCurrency
-    );
-
+  const name = seriesName(
+    symbol,
+    normalizedCurrency
+  );
 
   console.log(
     `\n[crypto] Historical ${name}`
   );
 
-
   console.log(
     `  Range: ${start.toISOString()} → ${end.toISOString()}`
   );
 
+  const data = await fetchCoinGeckoHistory(
+    coinId,
+    normalizedCurrency,
+    start,
+    end
+  );
 
-  const data =
-    await fetchCoinGeckoHistory(
-      coinId,
-      normalizedCurrency,
-      start,
-      end
-    );
-
-
-  const candles =
-    normalizeCryptoCandles(
-      symbol,
-      normalizedCurrency,
-      data
-    );
-
+  const candles = normalizeCryptoCandles(
+    symbol,
+    normalizedCurrency,
+    data
+  );
 
   console.log(
     `  CoinGecko returned ${candles.length} price points`
   );
 
-
-  if (
-    candles.length === 0
-  ) {
+  if (candles.length === 0) {
     return {
       symbol,
-
-      currency:
-        normalizedCurrency,
-
+      currency: normalizedCurrency,
       written: 0,
-
       total: 0,
     };
   }
 
-
-  const result =
-    await saveCandles(
-      symbol,
-      normalizedCurrency,
-      candles
-    );
-
+  const result = await saveCandles(
+    symbol,
+    normalizedCurrency,
+    candles
+  );
 
   console.log(
     `  ✓ ${name}: ${result.written} written`
   );
 
-
   return {
     symbol,
-
-    currency:
-      normalizedCurrency,
-
+    currency: normalizedCurrency,
     ...result,
   };
 }
-
 
 /* ============================================================================
    INCREMENTAL INGESTION
    ========================================================================== */
 
-
 /**
- * Ingest one crypto series incrementally.
+ * Ingest only new pricing points for one series.
  *
- * Firebase:
- *
- *   1 read → latest candle for symbol + currency
- *
- * CoinGecko:
- *
- *   only request data newer than latest
+ * Existing historical points are not rewritten
+ * during normal incremental ingestion.
  */
 export async function ingestCryptoAsset({
   symbol,
@@ -678,204 +449,134 @@ export async function ingestCryptoAsset({
   const normalizedCurrency =
     normalizeCurrency(currency);
 
-
-  const name =
-    seriesName(
-      symbol,
-      normalizedCurrency
-    );
-
+  const name = seriesName(
+    symbol,
+    normalizedCurrency
+  );
 
   console.log(
     `\n[crypto] Starting ${name} ingestion`
   );
 
-
-  /*
-   * IMPORTANT:
-   *
-   * The currency is part of the Firebase series.
-   *
-   * We must therefore ask for the latest candle for
-   * BTC/USD, BTC/EUR, BTC/GBP independently.
+  /**
+   * Retrieve the latest stored timestamp independently
+   * for each asset/currency combination.
    */
-  const latest =
-    await getLatestCandle(
-      symbol,
-      normalizedCurrency
-    );
+  const latest = await getLatestCandle(
+    symbol,
+    normalizedCurrency
+  );
 
-
-  const end =
-    new Date();
-
+  const end = new Date();
 
   let start;
 
-
-  if (
-    latest?.timestamp
-  ) {
-    /*
+  if (latest?.timestamp) {
+    /**
      * Start immediately after the last stored point.
      */
-    start =
-      new Date(
-        Number(
-          latest.timestamp
-        ) + 1
-      );
+    start = new Date(
+      Number(latest.timestamp) + 1
+    );
   } else {
-    /*
-     * No data exists yet for this particular
-     * symbol + currency combination.
+    /**
+     * Only backfill when this particular series
+     * does not contain existing data.
      */
     const historyDays =
-      days ??
-      MAX_HISTORY_DAYS;
+      days ?? MAX_HISTORY_DAYS;
 
-
-    start =
-      historyStart(
-        Math.min(
-          historyDays,
-          MAX_HISTORY_DAYS
-        )
-      );
+    start = historyStart(
+      Math.min(historyDays, MAX_HISTORY_DAYS)
+    );
   }
 
-
-  /*
-   * Safety fallback:
+  /**
+   * Provide a minimum live lookback when the latest
+   * stored point is recent.
    *
-   * If the latest candle is extremely recent, request
-   * a small lookback.
-   *
-   * The result is filtered below, so existing points
-   * are not written again.
+   * Existing timestamps are filtered out below.
    */
   if (
     latest?.timestamp &&
-    end.getTime() -
-      start.getTime() <
-      LIVE_LOOKBACK_MINUTES *
-        60 *
-        1000
+    end.getTime() - start.getTime() <
+      LIVE_LOOKBACK_MINUTES * 60 * 1000
   ) {
-    start =
-      new Date(
-        end.getTime() -
-          LIVE_LOOKBACK_MINUTES *
-            60 *
-            1000
-      );
+    start = new Date(
+      end.getTime() -
+        LIVE_LOOKBACK_MINUTES * 60 * 1000
+    );
   }
-
 
   console.log(
     `  Range: ${start.toISOString()} → ${end.toISOString()}`
   );
 
+  const data = await fetchCoinGeckoHistory(
+    coinId,
+    normalizedCurrency,
+    start,
+    end
+  );
 
-  const data =
-    await fetchCoinGeckoHistory(
-      coinId,
-      normalizedCurrency,
-      start,
-      end
-    );
+  const candles = normalizeCryptoCandles(
+    symbol,
+    normalizedCurrency,
+    data
+  );
 
-
-  const candles =
-    normalizeCryptoCandles(
-      symbol,
-      normalizedCurrency,
-      data
-    );
-
-
-  /*
-   * If we already had data, only keep points newer
-   * than the stored latest candle.
+  /**
+   * Preserve historical data by accepting only
+   * timestamps newer than the latest stored record.
    */
-  const newCandles =
-    latest?.timestamp
-      ? candles.filter(
-          (candle) =>
-            candle.timestamp >
-            Number(
-              latest.timestamp
-            )
-        )
-      : candles;
-
+  const newCandles = latest?.timestamp
+    ? candles.filter(
+        (candle) =>
+          candle.timestamp > Number(latest.timestamp)
+      )
+    : candles;
 
   console.log(
     `  CoinGecko returned ${candles.length} price points`
   );
 
-
   console.log(
     `  New price points: ${newCandles.length}`
   );
 
-
-  if (
-    newCandles.length === 0
-  ) {
+  if (newCandles.length === 0) {
     return {
       symbol,
-
-      currency:
-        normalizedCurrency,
-
+      currency: normalizedCurrency,
       written: 0,
-
       total: 0,
     };
   }
 
-
-  const result =
-    await saveCandles(
-      symbol,
-      normalizedCurrency,
-      newCandles
-    );
-
+  const result = await saveCandles(
+    symbol,
+    normalizedCurrency,
+    newCandles
+  );
 
   console.log(
     `  ✓ ${name}: ${result.written} written`
   );
 
-
   return {
     symbol,
-
-    currency:
-      normalizedCurrency,
-
+    currency: normalizedCurrency,
     ...result,
   };
 }
-
 
 /* ============================================================================
    HISTORICAL BACKFILL IF NEEDED
    ========================================================================== */
 
-
 /**
- * Initial historical ingestion.
- *
- * This checks the specific symbol + currency series.
- *
- * Therefore:
- *
- * BTC/USD existing
- * BTC/EUR missing
- *
- * will correctly cause BTC/EUR to be backfilled.
+ * Check whether one asset/currency series
+ * requires historical backfill.
  */
 export async function ingestCryptoHistoryIfNeeded({
   symbol,
@@ -886,199 +587,118 @@ export async function ingestCryptoHistoryIfNeeded({
   const normalizedCurrency =
     normalizeCurrency(currency);
 
+  const name = seriesName(
+    symbol,
+    normalizedCurrency
+  );
 
-  const name =
-    seriesName(
-      symbol,
-      normalizedCurrency
-    );
-
-
-  const latest =
-    await getLatestCandle(
-      symbol,
-      normalizedCurrency
-    );
-
+  const latest = await getLatestCandle(
+    symbol,
+    normalizedCurrency
+  );
 
   if (!latest) {
     console.log(
       `\n[crypto] ${name} has no stored data. Loading ${days} days.`
     );
 
-
     return ingestCryptoHistory({
       symbol,
       coinId,
-      currency:
-        normalizedCurrency,
+      currency: normalizedCurrency,
       days,
     });
   }
 
-
-  /*
-   * We intentionally do not automatically re-download
-   * historical data on every restart.
+  /**
+   * Never automatically download historical data
+   * again when the series already exists.
    */
   console.log(
     `\n[crypto] ${name} historical data already exists.`
   );
 
-
   console.log(
     `  Latest: ${new Date(
-      Number(
-        latest.timestamp
-      )
+      Number(latest.timestamp)
     ).toISOString()}`
   );
 
-
   return {
     symbol,
-
-    currency:
-      normalizedCurrency,
-
+    currency: normalizedCurrency,
     written: 0,
-
     total: 0,
-
     skipped: true,
   };
 }
-
 
 /* ============================================================================
    LIVE INGESTION
    ========================================================================== */
 
-
 /**
- * Normal live ingestion for ALL supported assets
- * and ALL supported currencies.
- *
- * Requests are deliberately sequential.
- *
- * This prevents nine immediate CoinGecko requests from
- * hitting the rate limiter at once.
+ * Sequentially ingest all supported assets
+ * and quote currencies.
  */
 export async function ingestCrypto() {
   const results = [];
 
-
-  let requestCompleted = false;
-
-
-  for (
-    const asset of
-      CRYPTO_ASSETS
-  ) {
-    for (
-      const currency of
-        CRYPTO_CURRENCIES
-    ) {
+  for (const asset of CRYPTO_ASSETS) {
+    for (const currency of CRYPTO_CURRENCIES) {
       try {
-        const result =
-          await ingestCryptoAsset({
-            ...asset,
-            currency,
-          });
+        const result = await ingestCryptoAsset({
+          ...asset,
+          currency,
+        });
 
-
-        results.push(
-          result
-        );
-
-
-        requestCompleted = true;
+        results.push(result);
       } catch (error) {
         console.error(
           `[crypto] Failed ${seriesName(
             asset.symbol,
             currency
           )}:`,
-          error?.message ||
-            error
+          error?.message || error
         );
 
-
-        /*
-         * Continue with the remaining series.
-         *
-         * A temporary CoinGecko failure for one series
-         * must not prevent the other currencies/assets
-         * from being attempted.
+        /**
+         * A failure for one pricing series must not
+         * prevent other series from being attempted.
          */
         results.push({
-          symbol:
-            asset.symbol,
-
-          currency:
-            normalizeCurrency(
-              currency
-            ),
-
+          symbol: asset.symbol,
+          currency: normalizeCurrency(currency),
           written: 0,
-
           total: 0,
-
-          error:
-            error?.message ||
-            String(error),
+          error: error?.message || String(error),
         });
       }
 
-
-      /*
-       * Do not hammer CoinGecko with back-to-back requests.
-       *
-       * This is also applied after a failed request because
-       * the failure may have been a rate-limit response.
+      /**
+       * Preserve the existing delay following both
+       * successful and failed requests.
        */
-      if (
-        requestCompleted ||
-        true
-      ) {
-        await waitBetweenRequests();
-      }
-
-
-      requestCompleted = false;
+      await waitBetweenRequests();
     }
   }
 
-
   return results;
 }
-
 
 /* ============================================================================
    HISTORICAL BACKFILL
    ========================================================================== */
 
-
 /**
- * Initial historical backfill for ALL supported
- * assets and currencies.
- *
- * Each series is checked independently.
- *
- * This is important when adding a new currency later.
+ * Check historical coverage independently
+ * for every supported pricing series.
  */
 export async function backfillCrypto() {
   const results = [];
 
-
-  for (
-    const asset of
-      CRYPTO_ASSETS
-  ) {
-    for (
-      const currency of
-        CRYPTO_CURRENCIES
-    ) {
+  for (const asset of CRYPTO_ASSETS) {
+    for (const currency of CRYPTO_CURRENCIES) {
       try {
         const result =
           await ingestCryptoHistoryIfNeeded({
@@ -1086,65 +706,36 @@ export async function backfillCrypto() {
             currency,
           });
 
-
-        results.push(
-          result
-        );
+        results.push(result);
       } catch (error) {
         console.error(
           `[crypto] Backfill failed ${seriesName(
             asset.symbol,
             currency
           )}:`,
-          error?.message ||
-            error
+          error?.message || error
         );
 
-
         results.push({
-          symbol:
-            asset.symbol,
-
-          currency:
-            normalizeCurrency(
-              currency
-            ),
-
+          symbol: asset.symbol,
+          currency: normalizeCurrency(currency),
           written: 0,
-
           total: 0,
-
-          error:
-            error?.message ||
-            String(error),
+          error: error?.message || String(error),
         });
       }
 
-
-      /*
-       * Historical backfill can also trigger CoinGecko's
-       * rate limiter when a newly-added series is missing.
-       *
-       * Keep the same spacing between series.
-       */
       await waitBetweenRequests();
     }
   }
 
-
   return results;
 }
-
 
 /* ============================================================================
    EXPORTS
    ========================================================================== */
 
-
-/**
- * Useful if another part of the ingestion engine needs to
- * inspect the configured assets/currencies.
- */
 export {
   CRYPTO_ASSETS,
   CRYPTO_CURRENCIES,
