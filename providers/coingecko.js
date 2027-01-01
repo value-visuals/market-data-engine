@@ -1,9 +1,12 @@
-const BASE_URL = "https://api.coingecko.com/api/v3";
-
-const API_KEY = process.env.COINGECKO_API_KEY;
+import {
+  getCoinGeckoConfig,
+  coinGeckoHttpError,
+} from "../config/coingecko.js";
 
 async function get(path, params = {}) {
-  const url = new URL(`${BASE_URL}${path}`);
+  const { baseUrl, headers } = getCoinGeckoConfig();
+
+  const url = new URL(`${baseUrl}${path}`);
 
   Object.entries(params).forEach(([key, value]) => {
     if (value !== undefined && value !== null) {
@@ -11,24 +14,30 @@ async function get(path, params = {}) {
     }
   });
 
-  const headers = {
-    accept: "application/json",
-  };
+  let response;
 
-  if (API_KEY) {
-    headers["x-cg-demo-api-key"] = API_KEY;
+  try {
+    response = await fetch(url, {
+      headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch {
+    throw coinGeckoHttpError();
   }
-
-  const response = await fetch(url, {
-    headers,
-  });
 
   const text = await response.text();
 
   if (!response.ok) {
-    throw new Error(
-      `CoinGecko ${response.status}: ${text}`
-    );
+    let body;
+
+    try {
+      body = JSON.parse(text);
+    } catch {
+      // Do not expose raw provider responses.
+    }
+
+    throw coinGeckoHttpError(response.status, body);
   }
 
   try {
